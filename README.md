@@ -53,9 +53,18 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 
 ## Install
 
-Supported platforms: **macOS and Linux**. The CLI and web interface also run in Linux under WSL2.
-**Native Windows: coming soon.** Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
-see [desktop/README.md](desktop/README.md) for build details.
+The CLI and browser workbench run on **Windows, macOS and Linux**. Packaged Electron desktop builds target
+macOS and Linux; see [desktop/README.md](desktop/README.md).
+
+On Windows, from this checkout in PowerShell (Python 3.11+ for Copilot):
+
+```powershell
+uv sync --locked --extra copilot --python 3.13
+uv run --no-sync freehand login copilot
+uv run --no-sync freehand models --provider copilot
+```
+
+This uses the official Copilot runtime directly. Managed account policies still apply; see [Copilot](docs/copilot.md).
 
 On macOS or Linux:
 

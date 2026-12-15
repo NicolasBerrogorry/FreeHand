@@ -134,6 +134,27 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  windows:
+    name: Windows host (Python ${{ matrix.python }})
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked --extra dev --python ${{ matrix.python }}
+      - run: >-
+          uv run --no-sync pytest -q tests/test_processes.py tests/test_windows_process.py tests/test_mcp.py
+          tests/test_mcp_reconnect.py
+          --durations=20 -o faulthandler_timeout=120
+
   # The runtime is copied into benchmark containers that may only have Python 3.9 and no packages.
   runtime-python39:
     needs: [scope, quality]
@@ -183,7 +204,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [scope, quality, core, browser, runtime-python39, install-script, desktop-dependencies]
+    needs: [scope, quality, core, browser, windows, runtime-python39, install-script, desktop-dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

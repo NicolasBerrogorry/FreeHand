@@ -164,6 +164,11 @@ freehand mcp tools files read_file   # one tool with its description and input s
 freehand mcp call files read_file '{"path": "todo.md"}'
 ```
 
+On Windows the tool name is still `bash`, but commands run in PowerShell (`pwsh`, or Windows PowerShell).
+Workbench terminals use ConPTY. To keep a stdio server alive across separate CLI calls, register it with
+`--persistent`, then run `freehand mcp serve NAME` in a terminal you keep open. The clients connect to a private
+per-logon named pipe; stopping that terminal ends the session. On Unix the persistent daemon can also start on demand.
+
 Servers are kept under `mcp_servers` in `~/.freehand/config.json`. `${NAME}` in `--env` and `--header` values is
 read from the environment at each call, so a token does not have to be in the file.
 
