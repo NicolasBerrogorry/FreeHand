@@ -4,8 +4,6 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-import pytest
-
 from freehand import snapshots
 from freehand.snapshots import SnapshotError, Snapshots
 
@@ -40,7 +38,6 @@ def test_stale_index_lock_is_cleaned_before_checkpoint(tmp_path):
 
 
 def test_index_lock_is_not_removed_when_flock_is_not_held(tmp_path, monkeypatch):
-    fcntl = pytest.importorskip("fcntl")
 
     _, snaps = _setup(tmp_path)
     assert snaps.checkpoint("first")
@@ -50,7 +47,7 @@ def test_index_lock_is_not_removed_when_flock_is_not_held(tmp_path, monkeypatch)
     def fail_flock(*args, **kwargs):
         raise OSError("locking unavailable")
 
-    monkeypatch.setattr(fcntl, "flock", fail_flock)
+    monkeypatch.setattr(snapshots.locks, "acquire", fail_flock)
     with snaps._locked():
         assert lock.exists()
     assert lock.exists()

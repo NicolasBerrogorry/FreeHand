@@ -28,9 +28,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:
-    import fcntl
-except ImportError:  # Windows: refreshes are not serialized across processes
-    fcntl = None  # type: ignore[assignment]
+    from . import locks
+except ImportError:
+    import locks
 
 try:
     from .. import __version__ as _version
@@ -64,6 +64,57 @@ class NeedLogin(AuthError):
 _PRIVATE_HOMES: set[str] = set()
 
 
+def _windows_private_home(path: Path) -> None:
+    """Protect FREEHAND_HOME with the same inheritable DACL as Windows mkdir(0700).
+
+    Native Windows has no POSIX stat mode for ACLs. Don't reset a matching DACL: Windows would
+    otherwise walk the existing sessions and propagate permissions on every new CLI invocation.
+    """
+    import ctypes
+    from ctypes import wintypes as w
+
+    resolved = path.resolve()
+    if resolved in (Path(resolved.anchor), Path.home().resolve()):
+        raise PermissionError("FREEHAND_HOME must be a dedicated private directory")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    ptr = ctypes.c_void_p
+    get = adv.GetNamedSecurityInfoW
+    get.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.POINTER(ptr), ptr, ptr, ptr, ctypes.POINTER(ptr)]
+    as_text = adv.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    as_text.argtypes = [ptr, w.DWORD, w.DWORD, ctypes.POINTER(w.LPWSTR), ptr]
+    from_text = adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    from_text.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(ptr), ptr]
+    set_security = adv.SetFileSecurityW
+    set_security.argtypes = [w.LPCWSTR, w.DWORD, ptr]
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.argtypes, free.restype = [ptr], ptr
+    # Protected, inheritable: SYSTEM, administrators, and the owner. This is CPython's mkdir(0700) DACL.
+    private = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+    desc, current, desired, owner = ptr(), w.LPWSTR(), ptr(), ptr()
+    error = get(str(path), 1, 5, ctypes.byref(owner), None, None, None, ctypes.byref(desc))
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        if not as_text(desc, 1, 4, ctypes.byref(current), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if current.value == private:
+            return
+        member = w.BOOL()
+        check = adv.CheckTokenMembership
+        check.argtypes = [ptr, ptr, ctypes.POINTER(w.BOOL)]
+        if not check(None, owner, ctypes.byref(member)) or not member.value:
+            raise PermissionError("Cannot secure a FREEHAND_HOME owned by another account")
+        if not from_text(private, 1, ctypes.byref(desired), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not set_security(str(path), 0x80000004, desired):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        for allocation in (desired, current, desc):
+            if allocation:
+                free(allocation)
+
+
 def home() -> Path:
     """$FREEHAND_HOME (default ~/.freehand), kept private to its owner (0700) like ~/.ssh.
 
@@ -73,11 +124,15 @@ def home() -> Path:
     path = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
     key = str(path)
     if key not in _PRIVATE_HOMES:
-        _PRIVATE_HOMES.add(key)
+        if os.name == "nt":
+            _windows_private_home(path)
+            _PRIVATE_HOMES.add(key)
+            return path
         with contextlib.suppress(OSError):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
             if path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
                 path.chmod(0o700)
+        _PRIVATE_HOMES.add(key)
     return path
 
 
@@ -208,13 +263,11 @@ class Store:
         """Serialize refreshes across processes: refresh tokens rotate, and a race invalidates one of them."""
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(self.root / "auth.lock", "a") as f:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_EX)
+            locks.acquire(f)
             try:
                 yield
             finally:
-                if fcntl:
-                    fcntl.flock(f, fcntl.LOCK_UN)
+                locks.release(f)
 
     def access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
         """A valid access token for the active account, refreshing it when it is near expiry (or when forced)."""

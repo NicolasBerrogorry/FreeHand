@@ -5,7 +5,6 @@ each takes it on a file descriptor of its own.
 """
 from __future__ import annotations
 
-import fcntl
 import io
 import json
 import threading
@@ -17,6 +16,7 @@ from fakes import FakeResponses, call, say, transcript
 from repl_driver import wait_until
 from freehand import server, session, ui
 from freehand.runtime.agent import Agent, SessionBusy
+from freehand.runtime import locks
 
 
 def journal(d):
@@ -125,9 +125,10 @@ def test_output_is_not_shared_into_a_turn_another_window_is_running(tmp_path):
                          console=Console(file=output, width=160, force_terminal=False))
     for d in (c.dir, app.dir):
         (d / ".state").mkdir(exist_ok=True)
-    with open(c.dir / ".state" / "session.lock", "a+") as web, open(app.dir / ".state" / "session.lock", "a+") as tty:
-        fcntl.flock(web, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(tty, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open(locks.session_file(c.dir, create=True), "a+") as web, \
+            open(locks.session_file(app.dir, create=True), "a+") as tty:
+        locks.acquire(web, blocking=False)
+        locks.acquire(tty, blocking=False)
         before = [saved(d) for d in (c.dir, app.dir)]
         event = c.shell("echo from-the-browser")
         app.shell("!echo from-the-terminal")

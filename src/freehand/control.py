@@ -20,14 +20,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import attachments, export, hooks, inputs, session, ui
+from freehand.runtime import locks
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
-
-try:
-    import fcntl
-except ImportError:  # Windows: no session lock to look at, and so no turn of another process to follow
-    fcntl = None  # type: ignore[assignment]
 
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
@@ -370,21 +366,21 @@ class Controller:
         """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
         with a shared lock let go at once, and only when there is reason to (see watch), since the other process
         could not take the lock in the moment this one holds it."""
-        if fcntl is None or self.busy:
+        if self.busy:
             return False
         try:
-            fd = os.open(self.agent.state_dir / "session.lock", os.O_RDONLY)
-        except OSError:
+            stream = open(locks.session_file(self.dir), "r+")
+        except FileNotFoundError:
             return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
+            locks.acquire(stream, blocking=False, shared=True)
+        except BlockingIOError:
             return True
         else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            locks.release(stream)
             return False
         finally:
-            os.close(fd)
+            stream.close()
 
     def mine(self) -> None:
         """What this process wrote to the journal is not another's work."""
@@ -1053,7 +1049,7 @@ class Controller:
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
         session._atomic_write_json(d / ".state" / "meta.json", meta)
-        copy = Agent(d)                                    # writes the transcript with its hash and last good copy
+        copy = Agent(d)  # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False
         copy.start()
         copy.items = items

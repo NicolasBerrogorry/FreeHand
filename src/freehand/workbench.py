@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, attachments, limits, session, workbench_state
-from freehand.runtime import auth
+from freehand.runtime import auth, locks
 from freehand.terminals import Terminal
 
 
@@ -278,14 +278,14 @@ def validate_advanced(values: dict) -> None:
 
 def locked(path: Path) -> bool:
     try:
-        import fcntl
-        with (path / ".state" / "session.lock").open("r") as stream:
+        with locks.session_file(path).open("r+") as stream:
             try:
-                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                locks.acquire(stream, shared=True, blocking=False)
             except BlockingIOError:
                 return True
-    except (ImportError, OSError):
+            else:
+                locks.release(stream)
+    except FileNotFoundError:
         pass
     return False
 

@@ -24,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from freehand.runtime import locks
+
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
 # into every session cost seconds before the first model call and hundreds of megabytes per session), and what
@@ -103,7 +105,7 @@ class Snapshots:
         self._flocked = False
         self._ignore_case: bool | None = None
         home = Path.home().resolve()
-        if workdir.resolve() in (home, Path("/")):
+        if workdir.resolve() in (home, Path(workdir.resolve().anchor)):
             self.disabled = f"undo is off when working directly in {workdir}"
             self._permanent_disabled = True
 
@@ -127,21 +129,21 @@ class Snapshots:
                 return
             self.git_dir.mkdir(parents=True, exist_ok=True)
             with open(self.git_dir / "freehand.lock", "a+") as f:
-                flocked = False
                 try:
-                    import fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                    flocked = True
-                except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
-                    pass
+                    locks.acquire(f)
+                except OSError:
+                    self._flocked = False
+                else:
+                    self._flocked = True
                 self._held = 1
-                self._flocked = flocked
                 try:
-                    if flocked:
+                    if self._flocked:
                         self._clear_stale_index_lock()
                     yield
                 finally:
                     self._held = 0
+                    if self._flocked:
+                        locks.release(f)
                     self._flocked = False
 
     def _git(self, *args: str, check: bool = True) -> str:
