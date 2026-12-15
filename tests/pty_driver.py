@@ -2,13 +2,11 @@
 hands the UI a console and so never reaches that mode; what a terminal is left in afterwards only shows here."""
 from __future__ import annotations
 
-import fcntl
 import os
 import re
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 from pathlib import Path
@@ -16,6 +14,11 @@ from pathlib import Path
 
 class Pty:
     def __init__(self, args: list[str], cwd: Path, env: dict[str, str], cols: int = 100, rows: int = 30) -> None:
+        if os.name == "nt":
+            import pytest
+            pytest.skip("This fixture inspects a POSIX controlling tty; Windows has native ConPTY tests")
+        import fcntl
+        import termios
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.master = master

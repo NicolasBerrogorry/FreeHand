@@ -1,9 +1,9 @@
 """An unsuccessful PTY setup must not consume a pair of file descriptors."""
 from __future__ import annotations
 
-import fcntl
-
 import pytest
+
+fcntl = pytest.importorskip("fcntl", reason="POSIX PTY setup")
 
 from freehand import terminals
 
