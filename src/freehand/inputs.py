@@ -14,7 +14,7 @@ from typing import Any, Iterable
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
-from freehand import attachments
+from freehand import attachments, processes
 from freehand.runtime.agent import truncate_middle
 from freehand.session import GIT
 
@@ -257,12 +257,14 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
-    proc = subprocess.Popen(["bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
-    if started:
-        started(proc)
+    from freehand.session import load_settings
+    chosen = processes.shell(load_settings().get("shell"))
+    proc = processes.spawn(chosen.command(command), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL)
     chunks = output if output is not None else []
     try:
+        if started:
+            started(proc)
         assert proc.stdout is not None
         while True:
             chunk = proc.stdout.read1(65536)
@@ -273,6 +275,8 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
         stop_shell(proc)
         raise
+    finally:
+        proc.close()
     return proc.returncode, truncate_middle(b"".join(chunks).decode("utf-8", "replace"), max_chars, None)
 
 
@@ -284,13 +288,9 @@ def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
 
 
 def stop_shell(proc: Any) -> None:
-    import signal
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        proc.kill_tree(force=False)
         proc.wait(2)
-    except (OSError, subprocess.TimeoutExpired):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    proc.wait()
+    except subprocess.TimeoutExpired:
+        proc.kill_tree()
+        proc.wait()

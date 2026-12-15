@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__
+from freehand import __version__, processes
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, providers
 
@@ -50,7 +50,7 @@ GOOGLE_SERVICES = {"vertex": ("Google Vertex AI", providers.CHAT),
 UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
                       "run `freehand` here once and trust the folder.")
 CHECK_TASK = ("This is a connectivity check of the Freehand harness. Call the bash tool with command "
-              "'echo freehand-check && cat check_token.txt' right now, then reply with its output.")
+              "'{command}' right now, then reply with its output.")
 
 
 def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, str]:
@@ -482,7 +482,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         model = model_arg or (CHECK_MODEL if CHECK_MODEL in slugs else (slugs[0] if slugs else None))
         if not model:
             return 1
-        run_cfg: dict[str, Any] = {"model": model, "reasoning_effort": args.effort, "auth": "chatgpt", "max_turns": 6}
+        run_cfg: dict[str, Any] = {"model": model, "reasoning_effort": args.effort, "auth": "chatgpt",
+                                   "shell": cfg.get("shell"), "max_turns": 6}
     else:
         problem = sess.credentials_problem(cfg)
         if problem:
@@ -513,13 +514,21 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     print(f"  model for the run: {model} (reasoning effort {args.effort})")
     events: Counter[str] = Counter()
+    check_command = "echo freehand-check && cat check_token.txt"
+    if os.name == "nt" or run_cfg.get("shell"):
+        kind = processes.shell(run_cfg.get("shell")).kind
+        if kind == "powershell":
+            check_command = "Write-Output freehand-check; Get-Content check_token.txt"
+        elif kind == "cmd":
+            check_command = "echo freehand-check && type check_token.txt"
     with tempfile.TemporaryDirectory(prefix="freehand-check-") as td:
         sdir, work = Path(td) / "session", Path(td) / "work"
         sdir.mkdir()
         work.mkdir()
         (work / "check_token.txt").write_text("ok\n", encoding="utf-8")
         shutil.copyfile(PROMPT, sdir / "prompt.md")
-        (sdir / "task.md").write_text(sess.context_block(work, project=False) + CHECK_TASK + "\n", encoding="utf-8")
+        (sdir / "task.md").write_text(sess.context_block(work, project=False)
+                                    + CHECK_TASK.format(command=check_command) + "\n", encoding="utf-8")
         (sdir / "config.json").write_text(json.dumps({**run_cfg, "workdir": str(work)}), encoding="utf-8")
         agent = runtime.Agent(sdir)
         agent.log_to_stderr = False
@@ -1032,8 +1041,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         row(None, "git", "not found (/undo snapshots disabled)")
     # 2. Shell
-    shell_bin = shutil.which("bash") or shutil.which("sh")
-    row(bool(shell_bin), "shell", shell_bin or "neither bash nor sh found on PATH")
+    try:
+        chosen_shell = processes.shell(session.load_settings().get("shell"))
+        row(True, "shell", chosen_shell.executable)
+    except (OSError, ValueError) as exc:
+        row(False, "shell", str(exc))
     # 3. Credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
     prob = session.credentials_problem(cfg)
@@ -1195,17 +1207,6 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw = sys.argv[1:] if argv is None else list(argv)
-    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
-        print(
-            "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
-            "Run Freehand inside WSL2 instead:\n"
-            "  1. PowerShell: wsl --install\n"
-            "  2. Inside WSL2: "
-            "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh",
-            file=sys.stderr,
-        )
-        return 2
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")

@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from freehand.processes import background_options
 from freehand.runtime import auth
 
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
@@ -109,7 +110,7 @@ def ensure(cwd: Path) -> dict[str, Any]:
     with os.fdopen(log_fd, "ab") as log:
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
         subprocess.Popen([*prefix, "web", "--daemon"], cwd=str(cwd), stdin=subprocess.DEVNULL,
-                         stdout=log, stderr=log, start_new_session=True)   # its own session: it outlives the app
+                         stdout=log, stderr=log, **background_options())  # intentionally outlives the app
     end = time.time() + START_TIMEOUT_S
     while time.time() < end:
         state = read_state()

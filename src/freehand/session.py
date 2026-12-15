@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-from freehand import modelmetadata
+from freehand import modelmetadata, processes
 from freehand.runtime import auth, locks, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
@@ -39,7 +39,7 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
-                 "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
+                 "shell", "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "send_reasoning", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
@@ -976,7 +976,13 @@ def environment(cwd: Path) -> str:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
     shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
+    shell_line = f"shell: {shell} (commands run in bash -lc)"
+    selected = load_settings().get("shell")
+    if os.name == "nt" or selected:
+        chosen = processes.shell(selected)
+        flags = chosen.flags
+        shell_line = f"shell: {chosen.name} (commands run in {chosen.name} {flags}; tool name: bash)"
+    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", shell_line,
              f"date: {time.strftime('%Y-%m-%d')}"]
     root = git_root(cwd)
     if root:
@@ -1080,6 +1086,15 @@ def own_command() -> str:
     found = shutil.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"
-    if getattr(sys, "frozen", False):
+    frozen = getattr(sys, "frozen", False)
+    selected = load_settings().get("shell")
+    if os.name == "nt" or selected:
+        kind = processes.shell(selected).kind
+        suffix = "" if frozen else " -m freehand"
+        if kind == "powershell":
+            return "& '" + sys.executable.replace("'", "''") + "'" + suffix
+        if kind == "cmd":
+            return f'"{sys.executable}"' + suffix
+    if frozen:
         return shlex.quote(sys.executable)
     return f"{shlex.quote(sys.executable)} -m freehand"

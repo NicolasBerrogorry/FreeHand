@@ -1651,6 +1651,7 @@ class Interactive:
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
 
     def run(self) -> int:
+        from prompt_toolkit.application import create_app_session
         from prompt_toolkit.patch_stdout import patch_stdout
         if self.log is not None:
             sys.stdout.write("\x1b[?1049h")    # the alternate screen, left once at the end
@@ -1665,7 +1666,7 @@ class Interactive:
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
         try:
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
-            with self.pt_input.raw_mode():
+            with create_app_session(input=self.pt_input, output=self.pt_output), self.pt_input.raw_mode():
                 try:
                     self.terminal_theme.set_auto(self.theme_setting not in style.PALETTES)
                     return self.loop(patch_stdout)

@@ -15,12 +15,13 @@ Freehand waits for the hook command itself; processes it starts in the backgroun
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from freehand import session
+from freehand import processes, session
 
 EVENTS = ("on_session_start", "pre_bash", "post_bash", "post_turn")
 DEFAULT_TIMEOUT_S = 15.0
@@ -79,11 +80,23 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                     tempfile.TemporaryFile() as stderr:
                 stdin.write(body)
                 stdin.seek(0)
-                done = subprocess.run(
-                    spec["command"], shell=True, stdin=stdin, stdout=stdout, stderr=stderr,
-                    timeout=spec["timeout_s"], cwd=str(cwd) if cwd and cwd.is_dir() else None,
-                )
-                reason = _hook_reason(stderr, stdout) if blocking and done.returncode != 0 else ""
+                cwd_arg = str(cwd) if cwd and cwd.is_dir() else None
+                selected = session.load_settings().get("shell")
+                if os.name == "nt" or selected:
+                    proc = processes.spawn(processes.shell(selected).command(spec["command"]), cwd=cwd_arg,
+                                           stdin=stdin, stdout=stdout, stderr=stderr)
+                    try:
+                        code = proc.wait(timeout=spec["timeout_s"])
+                    except BaseException:
+                        proc.kill_tree()
+                        proc.wait()
+                        raise
+                    finally:
+                        proc.close()
+                else:
+                    code = subprocess.run(spec["command"], shell=True, cwd=cwd_arg, stdin=stdin, stdout=stdout,
+                                          stderr=stderr, timeout=spec["timeout_s"]).returncode
+                reason = _hook_reason(stderr, stdout) if blocking and code else ""
         except subprocess.TimeoutExpired:
             if blocking:
                 return f"hook timed out after {spec['timeout_s']:g}s"
@@ -92,8 +105,8 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
             if blocking:
                 return f"hook could not run ({exc})"
             continue
-        if blocking and done.returncode != 0:
-            return reason or f"hook exited with status {done.returncode}"
+        if blocking and code != 0:
+            return reason or f"hook exited with status {code}"
     return None
 
 

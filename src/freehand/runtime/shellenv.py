@@ -9,7 +9,8 @@ import fnmatch
 from typing import Any
 
 CORE_ENV = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER", "TZ",
-            "FREEHAND_HOME", "FREEHAND_SESSION"}
+            "FREEHAND_HOME", "FREEHAND_SESSION", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "USERPROFILE",
+            "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"}
 DEFAULT_ENV_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*")
 
 
@@ -25,7 +26,7 @@ def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) ->
     if inherit == "none":
         out: dict[str, str] = {}
     elif inherit == "core":
-        out = {k: v for k, v in env.items() if k in CORE_ENV}
+        out = {k: v for k, v in env.items() if k.upper() in CORE_ENV}
     else:
         out = dict(env)
     ignore_defaults = env_policy.get("ignore_default_excludes", True)

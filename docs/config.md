@@ -351,6 +351,7 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
+| `shell` | executable name/path or `null` | platform default | PowerShell on Windows, bash/sh on Unix; used by tools and terminals |
 | `shell_environment_policy` | object | inherit all | subprocess env policy: `inherit` (`all`/`core`/`none`), `ignore_default_excludes` (`false` scrubs `*KEY*`/`*SECRET*`/`*TOKEN*`), `exclude`, `include_only`, `set` |
 | `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
 | `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
