@@ -31,6 +31,7 @@ dependencies = [
     "rich>=13.7",
     "anthropic>=1.13,<2",
     "pillow>=12.3",
+    "pywin32>=311; sys_platform == 'win32'",
 ]
 
 [project.urls]
