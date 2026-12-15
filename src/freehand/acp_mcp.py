@@ -11,17 +11,16 @@ import os
 import queue
 import re
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from freehand import mcp, session
+from freehand import mcp, mcp_local, processes, session
 from freehand.runtime import locks
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -157,7 +156,7 @@ class Slot:
         self.name, self.spec = name, spec
         self.lock = threading.Lock()
         self.guard = threading.RLock()
-        self.proc: subprocess.Popen | None = None
+        self.proc: processes.Process | None = None
         self.active = False
         self.replies: queue.Queue = queue.Queue(maxsize=1)
 
@@ -167,10 +166,11 @@ class Slot:
             if proc:
                 # Killing the whole group also closes any browser/MCP descendants started by the server.
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.kill_tree()
                 proc.wait()
                 proc.stdin.close()
                 proc.stdout.close()
+                proc.close()
 
     def request(self, msg: dict[str, Any], allowed: Callable[[], bool]) -> Any:
         # Do not execute queued tool calls after their CLI process has timed out or its turn was cancelled.
@@ -186,9 +186,9 @@ class Slot:
                     # a frozen desktop CLI has no -m: its entry point (desktop/bundle_entry.py) runs the worker
                     command = ([sys.executable, "__acp_mcp__"] if getattr(sys, "frozen", False)
                                else [sys.executable, "-m", "freehand.acp_mcp"])
-                    self.proc = subprocess.Popen(command,
+                    self.proc = processes.spawn(command,
                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                                                 stderr=subprocess.DEVNULL)
                     proc, replies = self.proc, self.replies
                     proc.stdin.write((json.dumps({"name": self.name, "spec": self.spec}) + "\n").encode())
 
@@ -235,15 +235,13 @@ class Broker:
         self.capacity = threading.BoundedSemaphore(32)
         self.slots = {name: Slot(name, spec) for name, spec in specs.items()}
         self.root: Path | None = None
-        self.sock: socket.socket | None = None
+        self.resources = contextlib.ExitStack()
         try:
             old = binding(directory, reconnect=True) or {}
-            self.root = Path(tempfile.mkdtemp(prefix="freehand-acp-", dir="/tmp"))
-            self.path = self.root / "mcp.sock"
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.bind(str(self.path))
-            self.sock.listen(16)
-            self.sock.settimeout(.1)
+            self.root = Path(tempfile.mkdtemp(prefix="freehand-acp-", dir=None if os.name == "nt" else "/tmp"))
+            self.resources.callback(shutil.rmtree, self.root)
+            self.path = mcp_local.pipe_address(str(self.root)) if os.name == "nt" else self.root / "mcp.sock"
+            self.accept = self.resources.enter_context(mcp_local.listen(self.path))
             removed = sorted(set(old.get("names", []) + old.get("removed", [])) - specs.keys())
             # Keep names outside transient state too: losing the socket marker must not enable global fallback.
             info = metadata(directory)
@@ -254,18 +252,15 @@ class Broker:
             self.thread = threading.Thread(target=self.serve, name="freehand-acp-mcp", daemon=True)
             self.thread.start()
         except Exception:
-            if self.sock:
-                self.sock.close()
-            if self.root:
-                shutil.rmtree(self.root)
+            self.resources.close()
             self.lease.close()
             raise
 
     def serve(self) -> None:
         while not self.closed.is_set():
             try:
-                conn, _ = self.sock.accept()
-            except socket.timeout:
+                conn = self.accept(time.monotonic() + .1)
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -274,13 +269,14 @@ class Broker:
                 continue
             threading.Thread(target=self.handle, args=(conn, self.epoch), daemon=True).start()
 
-    def handle(self, conn: socket.socket, epoch: int) -> None:
+    def handle(self, conn, epoch: int) -> None:
         try:
-            with conn:
-                conn.settimeout(5)
+            with contextlib.closing(conn):
                 try:
-                    with conn.makefile("rb") as stream:
-                        msg = json.loads(stream.readline(MAX_BYTES + 1))
+                    raw = conn.recv_bytes(time.monotonic() + 5)
+                    if len(raw) > MAX_BYTES:
+                        raise ValueError("MCP message too large")
+                    msg = json.loads(raw)
                     if self.closed.is_set():
                         return
                     result = self.slots[msg["name"]].request(
@@ -290,7 +286,10 @@ class Broker:
                     # Servers can put authorization headers or URLs in their errors. Never echo those to the model.
                     answer = {"error": "Session MCP request failed."}
                 with contextlib.suppress(OSError):
-                    conn.sendall((json.dumps(answer) + "\n").encode())
+                    body = json.dumps(answer).encode()
+                    if len(body) > MAX_BYTES:
+                        body = b'{"error":"Session MCP response too large."}'
+                    conn.send_bytes(body, time.monotonic() + 5)
         finally:
             self.capacity.release()
 
@@ -302,11 +301,10 @@ class Broker:
 
     def close(self) -> None:
         self.closed.set()
-        self.sock.close()
         for slot in self.slots.values():
             slot.stop()
         self.thread.join(1)
-        shutil.rmtree(self.root)
+        self.resources.close()
         self.lease.close()
 
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import sys
 import threading
 import time
@@ -12,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from fakes import process_alive
 from freehand import acp_mcp, mcp, session
 
 
@@ -89,14 +89,14 @@ def test_two_sessions_same_name_http_auth_and_session_ids_are_isolated(tmp_path,
                 assert sum(msg["method"] == "initialize" for msg, _ in seen) == 1
                 assert seen[-1][1]["Mcp-Session-Id"] == label
                 assert seen[-1][1]["Mcp-Protocol-Version"] == "2025-03-26"
-                for path in directory.rglob("*"):
-                    if path.is_file():
-                        text = path.read_text()
-                        assert secret1 not in text and secret2 not in text
             assert not session.settings_path().exists()
         finally:
             b1.close()
             b2.close()
+        for directory in (one, two):
+            for path in directory.rglob("*"):
+                if path.is_file():
+                    assert all(secret.encode() not in path.read_bytes() for secret in (secret1, secret2))
         assert not b1.root.exists() and not b2.root.exists()
         with remote(one) as stale, pytest.raises(mcp.McpError, match="reconnect"):
             stale.tools()
@@ -177,9 +177,7 @@ for line in sys.stdin:
         b.close()
     assert proc.poll() is not None
     for _ in range(50):
-        try:
-            os.kill(child, 0)
-        except ProcessLookupError:
+        if not process_alive(child):
             break
         time.sleep(.02)
     else:
@@ -248,7 +246,7 @@ def test_failed_broker_setup_releases_lease_and_private_socket(tmp_path, monkeyp
         return root
 
     def fail_marker(path, data):
-        if str(path).endswith(acp_mcp.MARKER):
+        if path.as_posix().endswith(acp_mcp.MARKER):
             raise OSError("disk write failed")
         original_write(path, data)
 

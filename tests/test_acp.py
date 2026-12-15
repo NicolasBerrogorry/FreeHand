@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from fakes import FakeResponses, call, say
+from fakes import FakeResponses, call, process_alive, say
 from freehand import session
 
 
@@ -127,7 +127,9 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
 
 
 def test_prompt_bash_stream_and_reload(peers, tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="printf acp-demo > result.txt; printf running")],
+    command = ("Set-Content -LiteralPath result.txt -Value acp-demo -NoNewline; Write-Output running" if os.name == "nt"
+               else "printf acp-demo > result.txt; printf running")
+    srv = FakeResponses([[call("bash", 1, command=command)],
                          [say("Done ✓")], [say("Resumed")]])
     configure(srv)
     try:
@@ -154,7 +156,8 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
 
 
 def test_cancel_running_command_and_continue(peers, tmp_path):
-    command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
+    command = ("Set-Content command.pid $PID; [Console]::Write('started'); Start-Sleep 20; New-Item should-not-exist"
+               if os.name == "nt" else "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist")
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
     configure(srv)
     try:
@@ -167,13 +170,12 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
                                  for c in m.get("params", {}).get("update", {}).get("content", [])
                                  if isinstance(c, dict)))
         pid = int((tmp_path / "command.pid").read_text())
-        os.kill(pid, 0)
+        assert process_alive(pid)
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        assert not process_alive(pid)
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
     finally:
@@ -333,7 +335,8 @@ def test_cancel_model_wait_and_stream_then_continue(peers, tmp_path, monkeypatch
 
 
 def test_eof_during_a_command_stops_it(peers, tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="sleep 20; touch should-not-exist")]])
+    command = "Start-Sleep 20; New-Item should-not-exist" if os.name == "nt" else "sleep 20; touch should-not-exist"
+    srv = FakeResponses([[call("bash", 1, command=command)]])
     configure(srv)
     try:
         peer = peers()
@@ -350,7 +353,8 @@ def test_eof_during_a_command_stops_it(peers, tmp_path):
 def test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp(peers, tmp_path):
     from test_acp_mcp import http_server
     barrier = threading.Barrier(2)
-    command = session.own_command() + ' mcp call host echo "{}"; pwd > cwd.txt'
+    cwd = "(Get-Location).Path | Set-Content cwd.txt" if os.name == "nt" else "pwd > cwd.txt"
+    command = session.own_command() + ' mcp call host echo "{}"; ' + cwd
 
     def first(_):
         barrier.wait(4)
@@ -446,10 +450,15 @@ def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
-    import fcntl
+    from freehand.runtime import locks
     from freehand import acp, control
     srv = FakeResponses([[say("sent the second time")]])
     configure(srv)
@@ -473,8 +482,8 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         def taken_first(*args):
             # another Freehand process takes the session after send() found it free and before the turn locks it
             ctl.work = work
-            with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
-                fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with open(locks.session_file(ctl.dir, create=True), "a+") as elsewhere:
+                locks.acquire(elsewhere, blocking=False)
                 work(*args)
 
         ctl.work = taken_first

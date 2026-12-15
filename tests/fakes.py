@@ -23,6 +23,30 @@ PROMPT = PKG / "prompt.md"
 TEST_PRICING = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
 
 
+def process_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # os.kill(pid, 0) terminates a process on Windows rather than checking that it exists.
+        import pywintypes
+        import win32api
+        import win32con
+        import win32event
+        try:
+            handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+        except pywintypes.error as exc:
+            if exc.winerror == 87:  # no process with this ID
+                return False
+            raise
+        try:
+            return win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT
+        finally:
+            handle.Close()
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 def load_runtime(session: Path):
     os.environ["FREEHAND_SESSION"] = str(session)
     spec = importlib.util.spec_from_file_location("freehand_runtime_under_test", RUNTIME / "agent.py")

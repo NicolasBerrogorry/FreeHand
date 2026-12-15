@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import errno
 import json
 import os
 import queue
@@ -370,6 +371,35 @@ class Server:
             conv.close()
 
 
+def input_chunks(fd: int, stopped: threading.Event):
+    if os.name == "nt":
+        import msvcrt
+        import pywintypes
+        import win32file
+        import win32pipe
+        import winerror
+        msvcrt.setmode(fd, os.O_BINARY)
+        handle = msvcrt.get_osfhandle(fd)
+        pipe = win32file.GetFileType(handle) == win32file.FILE_TYPE_PIPE
+    while not stopped.is_set():
+        if os.name == "nt" and pipe:
+            try:
+                _, available, _ = win32pipe.PeekNamedPipe(handle, 0)
+            except pywintypes.error as exc:
+                if exc.winerror in (winerror.ERROR_BROKEN_PIPE, winerror.ERROR_NO_DATA):
+                    return
+                raise
+            if not available:
+                stopped.wait(.02)
+                continue
+        elif os.name != "nt" and not select.select([fd], [], [], .1)[0]:
+            continue
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return
+        yield chunk
+
+
 class Stdio:
     """Bounded output: memory stays bounded however slowly the client reads, and a client that stops reading holds up a
     sender (and with it a cancellation) for at most STALL_S, after which it counts as gone."""
@@ -395,8 +425,20 @@ class Stdio:
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
-        os.set_blocking(fd, False)
+        windows_pipe = False
         try:
+            if os.name == "nt":
+                import msvcrt
+                import win32file
+                import win32pipe
+                msvcrt.setmode(fd, os.O_BINARY)
+                handle = msvcrt.get_osfhandle(fd)
+                windows_pipe = win32file.GetFileType(handle) == win32file.FILE_TYPE_PIPE
+                if windows_pipe:
+                    # Even on Python 3.10, a full anonymous pipe must not hold shutdown open.
+                    win32pipe.SetNamedPipeHandleState(handle, win32pipe.PIPE_NOWAIT, None, None)
+            else:
+                os.set_blocking(fd, False)
             while not self.stopped.is_set():
                 try:
                     data = memoryview(self.queue.get(timeout=.1))
@@ -409,11 +451,19 @@ class Stdio:
                     if time.monotonic() > deadline:
                         self.stopped.set()
                         break
-                    if select.select([], [fd], [], .1)[1]:
-                        try:
-                            data = data[os.write(fd, data):]
-                        except BlockingIOError:
-                            continue
+                    if os.name != "nt" and not select.select([], [fd], [], .1)[1]:
+                        continue
+                    try:
+                        written = os.write(fd, data)
+                    except OSError as exc:
+                        # Older Windows CRTs report a full nonblocking pipe as ENOSPC instead of EAGAIN.
+                        if not isinstance(exc, BlockingIOError) and not (windows_pipe and exc.errno == errno.ENOSPC):
+                            raise
+                        written = 0
+                    if written:
+                        data = data[written:]
+                    elif os.name == "nt":
+                        self.stopped.wait(.01)
         except OSError:
             pass
         finally:
@@ -431,13 +481,7 @@ def run(overrides: dict[str, Any] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     try:
-        fd = sys.stdin.fileno()
-        while not wire.stopped.is_set():
-            if not select.select([fd], [], [], .1)[0]:
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
+        for chunk in input_chunks(sys.stdin.fileno(), wire.stopped):
             buffer += chunk
             while b"\n" in buffer:
                 raw, buffer = buffer.split(b"\n", 1)
