@@ -891,9 +891,12 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         print(f"No MCP server is called {args.server!r}" + (f"; there are: {', '.join(known)}." if known else
               "; none is set up (`freehand mcp add`)."), file=sys.stderr)
         return 2
-    if action == "_daemon":
-        return mcp.serve_daemon(args.server, spec)
     try:
+        if action in ("_daemon", "serve"):
+            if spec.get("url") or not spec.get("persistent"):
+                print("Only a persistent stdio registration can be served.", file=sys.stderr)
+                return 2
+            return mcp.serve_daemon(args.server, spec)
         if action == "call":
             text = sys.stdin.read() if args.arguments == "-" else args.arguments
             try:
@@ -926,7 +929,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
                     print(f"{t['name']}  {first[:160]}")
                 if not tools:
                     print(f"{args.server} offers no tools.")
-    except mcp.McpError as exc:
+    except (mcp.McpError, OSError) as exc:
         print(f"{args.server}: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -1292,6 +1295,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="keep a stdio server running in the background across calls (idle timeout 5 min)")
     a.add_argument("argv", nargs="*", metavar="COMMAND", help="after `--`: the command that starts the server")
     m.add_parser("remove", help="remove a server").add_argument("server", metavar="NAME")
+    m.add_parser("serve", help="Host a persistent stdio session in the foreground").add_argument("server")
     d_mcp = m.add_parser("_daemon", help=argparse.SUPPRESS)
     d_mcp.add_argument("server", metavar="NAME")
     t = m.add_parser("tools", help="a server's tools; with a tool's name, its description and input schema")

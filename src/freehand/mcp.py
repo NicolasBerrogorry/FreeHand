@@ -19,12 +19,14 @@ elicitation) are answered "not supported".
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import queue
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,8 +38,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__
-from freehand.runtime import auth
+from freehand import __version__, mcp_local
+from freehand.runtime import auth, locks
 
 PROTOCOL = "2025-06-18"
 TIMEOUT_S = 120.0
@@ -47,6 +49,10 @@ _SAFE_EXT = re.compile(r"^[a-z0-9]{1,10}$")
 
 class McpError(Exception):
     """What went wrong with a server, in words for whoever ran the command."""
+
+
+class ReplyTimeout(McpError):
+    """The request may already have run on the server; do not resend it."""
 
 
 def expand(value: Any) -> str:
@@ -127,7 +133,7 @@ class Stdio:
         try:
             message = self.inbox.get(timeout=timeout)
         except queue.Empty:
-            raise McpError(f"no answer from the server in {timeout:g} seconds" + self.said()) from None
+            raise ReplyTimeout(f"no answer from the server in {timeout:g} seconds" + self.said()) from None
         if message is None:
             self.inbox.put(None)
             try:
@@ -214,6 +220,7 @@ class Http:
 # ---- client ------------------------------------------------------------------------------------------------------- #
 class Client:
     def __init__(self, name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> None:
+        self.deadline: float | None = None
         self.name, self.timeout, self.n = name, timeout, 0
         self.transport: Any = Http(spec) if spec.get("url") else Stdio(spec)
         if isinstance(self.transport, Http):
@@ -240,7 +247,13 @@ class Client:
         self.transport.send({"jsonrpc": "2.0", "id": wanted, "method": method,
                              **({"params": params} if params else {})})
         while True:
-            message = self.transport.receive(self.timeout)
+            timeout = self.timeout if self.deadline is None else min(self.timeout, self.deadline - time.monotonic())
+            if timeout <= 0:
+                raise McpError(f"no answer from the server in {self.timeout:g} seconds")
+            try:
+                message = self.transport.receive(timeout)
+            except ReplyTimeout:
+                raise McpError(f"no answer from the server in {self.timeout:g} seconds" + self.transport.said()) from None
             if "method" in message:                  # the server's own request or notification, not our answer
                 if "id" in message:
                     reply = ({"result": {}} if message["method"] == "ping" else
@@ -282,34 +295,34 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
         "command": spec.get("command"), "args": spec.get("args") or [],
         "cwd": spec.get("cwd"), "env": {str(k): expand(v) for k, v in sorted((spec.get("env") or {}).items())},
     }, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    if os.name == "nt":
+        return Path(mcp_local.pipe_address(f"{os.path.normcase(str(auth.home().resolve()))}\0{name}\0{sig}"))
     root = auth.home() / "mcp"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Unix socket paths are limited (~104 bytes on macOS), so keep the basename short.
     short = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:20]
     path = root / f"{short}-{sig}.sock"
     if len(os.fsencode(path)) > 96:
-        path = Path(tempfile.gettempdir()) / f"fh-mcp-{os.getuid() if hasattr(os, 'getuid') else 0}-{sig}.sock"
+        signature = hashlib.sha256(f"{root.resolve()}\0{name}\0{sig}".encode()).hexdigest()[:20]
+        path = Path(tempfile.gettempdir()) / f"fh-mcp-{os.getuid()}-{signature}.sock"
     return path
 
 
 def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
     if isinstance(timeout, bool) or not (0 < timeout < float("inf")):
         raise McpError("timeout must be a positive finite number")
-    body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    buf = bytearray()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)
-        try:
-            s.connect(str(sock_path))
-            s.sendall(body)
-            s.shutdown(socket.SHUT_WR)
-            while chunk := s.recv(65536):
-                buf.extend(chunk)
-        except TimeoutError:
-            raise McpError(f"no answer from the server in {timeout:g} seconds") from None
-        except OSError as exc:
-            raise McpError(f"the persistent MCP proxy could not be reached ({exc.strerror or exc})") from None
-    raw = buf.decode("utf-8", "replace").strip()
+    deadline = time.monotonic() + timeout
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    if len(body) > mcp_local.MAX_BYTES:
+        raise McpError("MCP message too large")
+    try:
+        with contextlib.closing(mcp_local.connect(sock_path, deadline)) as channel:
+            channel.send_bytes(body, deadline)
+            raw = channel.recv_bytes(deadline).decode("utf-8", "replace").strip()
+    except TimeoutError:
+        raise McpError(f"no answer from the server in {timeout:g} seconds") from None
+    except (OSError, EOFError, ValueError) as exc:
+        raise McpError(f"the persistent MCP proxy could not be reached ({exc})") from exc
     if not raw:
         raise McpError("the persistent MCP proxy closed without answering")
     try:
@@ -342,88 +355,69 @@ def _unlink_socket(path: Path, ident: tuple[int, int] | None) -> None:
 
 
 def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S) -> int:
-    """Keep one stdio MCP server alive behind a 0600 Unix domain socket until idle for *idle_s* seconds."""
-    if not hasattr(socket, "AF_UNIX"):
-        return 1
-    sock_path = _socket_path(name, spec)
-    sock_path.unlink(missing_ok=True)
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock_id: tuple[int, int] | None = None
-    old_umask = os.umask(0o177)
-    try:
-        srv.bind(str(sock_path))
-        sock_id = _socket_id(sock_path)
-        os.chmod(sock_path, 0o600)
-    finally:
-        os.umask(old_umask)
-    srv.listen(16)
-    srv.settimeout(1.0)
-    lock = threading.Lock()
-    last_active = time.time()
-
-    def _release_socket() -> None:
-        try:
-            srv.close()
-        except OSError:
-            pass
-        _unlink_socket(sock_path, sock_id)
-
-    try:
-        with Client(name, {**spec, "persistent": False}) as client:
-            while time.time() - last_active < idle_s and _client_alive(client):
+    """Keep the initialized stdio server alive across local clients, until it exits or goes idle."""
+    address = _socket_path(name, spec)
+    with contextlib.ExitStack() as stack:
+        if os.name != "nt":
+            lease = stack.enter_context(address.with_suffix(".lock").open("a+"))
+            locks.acquire(lease, blocking=False)
+            if address.exists() or address.is_symlink():
+                current = address.lstat()
+                if current.st_uid != os.getuid() or not stat.S_ISSOCK(current.st_mode):
+                    raise FileExistsError(f"not an owned socket: {address}")
                 try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
+                    active = mcp_local.connect(address, time.monotonic() + 1)
+                except ConnectionRefusedError:
+                    address.unlink(missing_ok=True)
+                else:
+                    active.close()
+                    raise FileExistsError(f"persistent server already running: {address}")
+        accept = stack.enter_context(mcp_local.listen(address))
+        if os.name != "nt":
+            stack.callback(_unlink_socket, address, _socket_id(address))
+        with Client(name, {**spec, "persistent": False}) as client:
+            last_active = time.monotonic()
+            while _client_alive(client) and time.monotonic() < last_active + idle_s:
+                try:
+                    conn = accept(min(last_active + idle_s, time.monotonic() + 1))
+                except TimeoutError:
                     continue
-                last_active = time.time()
-                with conn:
-                    conn.settimeout(TIMEOUT_S)
-                    buf = b""
-                    while not buf.endswith(b"\n"):
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        buf += chunk
+                with contextlib.closing(conn):
+                    stop = False
                     try:
-                        req = json.loads(buf.decode("utf-8", "replace") or "{}")
+                        req = json.loads(conn.recv_bytes(time.monotonic() + TIMEOUT_S))
+                        timeout = req.get("timeout")
+                        client.timeout = (float(timeout) if isinstance(timeout, (int, float))
+                                          and not isinstance(timeout, bool) and 0 < timeout < float("inf") else TIMEOUT_S)
+                        deadline = req.get("deadline")
+                        client.deadline = (min(deadline, time.monotonic() + client.timeout)
+                                           if isinstance(deadline, (float, int)) else None)
+                        if client.deadline is not None and client.deadline <= time.monotonic():
+                            raise McpError("request expired before dispatch")
                         op = req.get("op")
-                        req_timeout = req.get("timeout")
-                        with lock:
-                            client.timeout = (float(req_timeout)
-                                              if isinstance(req_timeout, (int, float))
-                                              and not isinstance(req_timeout, bool)
-                                              and 0 < req_timeout < float("inf")
-                                              else TIMEOUT_S)
-                            if op == "ping":
-                                reply: dict[str, Any] = (
-                                    {"ok": True} if _client_alive(client) else {"error": "the server stopped"}
-                                )
-                            elif op == "tools":
-                                reply = {"tools": client.tools()}
-                            elif op == "call":
-                                reply = {"result": client.call(str(req.get("tool") or ""),
-                                                               dict(req.get("arguments") or {}))}
-                            elif op == "stop":
-                                _release_socket()
-                                conn.sendall(b'{"ok":true}\n')
-                                break
-                            else:
-                                reply = {"error": f"unknown op {op!r}"}
-                    except Exception as exc:  # noqa: BLE001
-                        reply = {"error": str(exc) or exc.__class__.__name__}
-                    dead = not _client_alive(client)
-                    if dead:
-                        # Release the path before replying so the next call starts a fresh daemon right away.
-                        _release_socket()
-                    try:
-                        conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
-                    except OSError:
-                        pass
-                    if dead:
+                        if op == "ping":
+                            reply = {"ok": True} if _client_alive(client) else {"error": "the server stopped"}
+                        elif op == "tools":
+                            reply = {"tools": client.tools()}
+                        elif op == "call":
+                            reply = {"result": client.call(str(req.get("tool") or ""), dict(req.get("arguments") or {}))}
+                        elif op == "stop":
+                            stop, reply = True, {"ok": True}
+                        else:
+                            reply = {"error": f"unknown op {op!r}"}
+                    except Exception as exc:
+                        reply = {"error": str(exc) or type(exc).__name__}
+                    stop = stop or not _client_alive(client)
+                    if stop:
+                        stack.close()  # A new caller can start a fresh daemon before this reply arrives.
+                    with contextlib.suppress(OSError, EOFError):
+                        body = json.dumps(reply, ensure_ascii=False).encode()
+                        if len(body) + 1 > mcp_local.MAX_BYTES:
+                            body = b'{"error":"MCP reply too large"}'
+                        conn.send_bytes(body, time.monotonic() + TIMEOUT_S)
+                    if stop:
                         break
-                last_active = time.time()
-    finally:
-        _release_socket()
+                last_active = time.monotonic()
     return 0
 
 
@@ -435,13 +429,18 @@ class PersistentClient:
         self.sock = _socket_path(name, spec)
 
     def _ensure(self) -> None:
+        if os.name == "nt":
+            # The daemon belongs to its own terminal, not to the shell tool's kill-on-close job.
+            return
         if self.sock.exists():
-            sock_id = _socket_id(self.sock)
             try:
                 _sock_call(self.sock, {"op": "ping"}, timeout=2.0)
                 return
-            except (OSError, McpError, ValueError):
-                _unlink_socket(self.sock, sock_id)
+            except McpError as exc:
+                retired = str(exc) == "the server stopped" or not self.sock.exists()
+                if not retired and not isinstance(exc.__cause__, (FileNotFoundError, ConnectionRefusedError,
+                                                                 ConnectionResetError, BrokenPipeError)):
+                    raise
         # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
         subprocess.Popen([*prefix, "mcp", "_daemon", self.name],
@@ -465,20 +464,28 @@ class PersistentClient:
     def __exit__(self, *exc: Any) -> None:
         pass
 
+    def _call(self, payload: dict[str, Any]) -> dict[str, Any]:
+        deadline = time.monotonic() + self.timeout
+        try:
+            return _sock_call(self.sock, {**payload, "deadline": deadline, "timeout": self.timeout}, self.timeout)
+        except McpError as exc:
+            if os.name == "nt" and isinstance(exc.__cause__, FileNotFoundError):
+                raise McpError(f"start `freehand mcp serve {self.name}` in a separate terminal first") from None
+            raise
+
     def tools(self) -> list[dict[str, Any]]:
-        return list(_sock_call(self.sock, {"op": "tools", "timeout": self.timeout}, self.timeout).get("tools") or [])
+        return list(self._call({"op": "tools"}).get("tools") or [])
 
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        payload = {"op": "call", "tool": tool, "arguments": arguments, "timeout": self.timeout}
-        return dict(_sock_call(self.sock, payload, self.timeout).get("result") or {})
+        return dict(self._call({"op": "call", "tool": tool, "arguments": arguments}).get("result") or {})
 
 
 def open_client(name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> Any:
-    """Use PersistentClient when *spec* opts into persistent stdio mode on a POSIX host, else a fresh Client."""
+    """Use a persistent local endpoint when requested; ordinary stdio/HTTP keeps its normal session scope."""
     if "_acp_socket" in spec:
         from freehand.acp_mcp import Remote
         return Remote(name, spec, timeout)
-    if spec.get("persistent") and not spec.get("url") and hasattr(socket, "AF_UNIX"):
+    if spec.get("persistent") and not spec.get("url") and (os.name == "nt" or hasattr(socket, "AF_UNIX")):
         return PersistentClient(name, spec, timeout=timeout)
     return Client(name, spec, timeout=timeout)
 
