@@ -4,10 +4,13 @@ from __future__ import annotations
 import io
 import multiprocessing
 import os
+import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
@@ -17,6 +20,7 @@ from freehand import cli, hooks, inputs, processes, session, workbench
 from freehand.runtime import locks, shellenv
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, tool_specs
 from freehand.runtime.processes import shell
+from freehand.terminals import Terminal
 
 HOST_SHELL = "pwsh" if os.name == "nt" else "bash"
 
@@ -233,3 +237,96 @@ def test_connectivity_check_requests_and_executes_the_selected_shell_syntax(name
         assert text in str(srv.requests[0]["input"])
     finally:
         srv.close()
+
+
+def test_terminal_round_trip_resize_and_shutdown(tmp_path):
+    session.save_setting("shell", HOST_SHELL)
+    terminal = Terminal(tmp_path, "test")
+    try:
+        terminal.resize(40, 110)
+        terminal.write(command("Write-Output ('terminal-' + 'ready')\r", "printf 'terminal-%s\\n' ready\n"))
+
+        def received():
+            text = terminal.read()["output"]
+            if "\x1b[6n" in text:
+                terminal.write("\x1b[1;1R")
+            return "terminal-ready" in text
+
+        wait_for(received)
+        assert terminal.read()["exit"] is None
+    finally:
+        terminal.close()
+    assert terminal.read()["exit"] is not None
+    assert not terminal.reader.is_alive()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ConPTY ownership")
+def test_terminal_creation_failure_releases_its_job(tmp_path, monkeypatch):
+    import winpty
+    from freehand import windows_process
+    from freehand.terminals import WindowsPty
+    closed = []
+    monkeypatch.setattr(windows_process, "WindowsJob", lambda: SimpleNamespace(close=lambda: closed.append(True)))
+
+    def unavailable(*args, **kwargs):
+        raise OSError("ConPTY unavailable")
+
+    monkeypatch.setattr(winpty, "PTY", unavailable)
+    with pytest.raises(OSError, match="ConPTY unavailable"):
+        WindowsPty(tmp_path, shell(HOST_SHELL), dict(os.environ))
+    assert closed == [True]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX hangup handling")
+def test_terminal_closes_its_reader_when_a_child_ignores_hangup(tmp_path):
+    session.save_setting("shell", "bash")
+    terminal = Terminal(tmp_path, "test")
+    child = []
+    try:
+        terminal.write("sh -c 'trap \"\" HUP; printf \"surviving-%s:%s\\n\" child \"$$\"; exec sleep 30' &\n")
+
+        def ready():
+            match = re.search(r"surviving-child:(\d+)", terminal.read()["output"])
+            if match:
+                child.append(int(match[1]))
+            return bool(match)
+
+        wait_for(ready)
+        terminal.close()
+        assert not terminal.reader.is_alive()
+    finally:
+        if child:
+            try:
+                os.kill(child[0], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        terminal.close()
+
+
+def test_web_terminal_uses_the_same_native_backend(tmp_path):
+    from test_server import Client
+    session.save_setting("shell", HOST_SHELL)
+    client = Client(tmp_path / "project")
+    try:
+        session.set_trust(client.hub.cwd, True)
+        status, created = client.request("/api/sessions", {})
+        assert status == 200, created
+        sid = created["id"]
+        status, opened = client.request("/api/workbench/terminal", {"session": sid, "action": "start"})
+        assert status == 200, opened
+        terminal = client.hub.workbench.terminals[opened["id"]]
+        terminal.write(command("Write-Output ('web-' + 'ready')\r", "printf 'web-%s\\n' ready\n"))
+
+        def received():
+            text = terminal.read()["output"]
+            if "\x1b[6n" in text:
+                terminal.write("\x1b[1;1R")
+            return "web-ready" in text
+
+        wait_for(received)
+        status, closed = client.request("/api/workbench/terminal", {
+            "session": sid, "action": "close", "id": opened["id"]})
+        assert status == 200, closed
+        assert not terminal.reader.is_alive()
+    finally:
+        client.close()

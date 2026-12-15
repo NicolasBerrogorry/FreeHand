@@ -9,8 +9,8 @@ def main() -> None:
     import fcntl
     import termios
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    shell = sys.argv[-1]
-    os.execv(shell, [shell, "-i"])
+    command = sys.argv[2:] if sys.argv[1:2] == ["__terminal__"] else sys.argv[1:]
+    os.execv(command[0], command)
 
 
 if __name__ == "__main__":
